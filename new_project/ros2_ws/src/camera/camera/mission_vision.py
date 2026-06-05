@@ -64,6 +64,7 @@ class MissionVisionNode(Node):
         self.declare_parameter("qr_confirm_frames", 3)
         self.declare_parameter("target_confirm_frames", 3)
         self.declare_parameter("target_release_frames", 5)
+        self.declare_parameter("target_collect_frames", 5)
         self.declare_parameter("qr_task_topic", "/qr_task")
         self.declare_parameter("target_event_topic", "/target_event")
         self.declare_parameter("skip_qr", False)
@@ -74,6 +75,7 @@ class MissionVisionNode(Node):
         self.declare_parameter("ignored_target_labels", ["cloud", "keyboard"])
         self.declare_parameter("target_rank_k", 20)
         self.declare_parameter("target_rank_min_score", 0.004)
+        self.declare_parameter("qr_target_min_score", 0.1)
 
         cls_model_path = str(self.get_parameter("cls_model_path").value)
         cls_names_path = str(self.get_parameter("cls_names_path").value)
@@ -85,6 +87,7 @@ class MissionVisionNode(Node):
         self.qr_confirm_frames = max(1, int(self.get_parameter("qr_confirm_frames").value))
         self.target_confirm_frames = max(1, int(self.get_parameter("target_confirm_frames").value))
         self.target_release_frames = max(1, int(self.get_parameter("target_release_frames").value))
+        self.target_collect_frames = max(1, int(self.get_parameter("target_collect_frames").value))
         self.wait_ring_after_qr = bool(self.get_parameter("wait_ring_after_qr").value)
         self.ring_confirm_frames = max(1, int(self.get_parameter("ring_confirm_frames").value))
         self.ring_min_radius_ratio = float(self.get_parameter("ring_min_radius_ratio").value)
@@ -96,6 +99,7 @@ class MissionVisionNode(Node):
         }
         self.target_rank_k = max(1, int(self.get_parameter("target_rank_k").value))
         self.target_rank_min_score = max(0.0, float(self.get_parameter("target_rank_min_score").value))
+        self.qr_target_min_score = max(0.0, float(self.get_parameter("qr_target_min_score").value))
 
         if not Path(cls_model_path).exists():
             self.get_logger().warning(f"cls model not found: {cls_model_path}")
@@ -138,6 +142,7 @@ class MissionVisionNode(Node):
         self._recent_qr_results: deque[tuple[str, float]] = deque(maxlen=10)
         self._collect_count = 0
         self._collect_results: list[tuple[str, float]] = []
+        self._collect_fallback_results: list[tuple[str, float]] = []
         self.create_subscription(Int32, "/pic_enable", self._on_pic_enable, 10)
 
         src = "direct camera" if self.camera is not None else f"topic {self.image_topic}"
@@ -186,18 +191,14 @@ class MissionVisionNode(Node):
             self.target_empty_frames = 0
             self._collect_count = 0
             self._collect_results = []
-            if self._recent_qr_results:
-                best_label, best_score = max(self._recent_qr_results, key=lambda x: x[1])
-                self.target_event_pub.publish(String(data=best_label))
-                self.latched_target = best_label
-                self.get_logger().info(
-                    f"pic_enable=1 -> 使用02前{len(self._recent_qr_results)}帧缓存"
-                    f" -> 发布: {best_label} ({best_score:.3f})"
-                )
-            else:
-                self._collect_count = 5
-                self._collect_results = []
-                self.get_logger().info("pic_enable=1 -> 无02前缓存，开始采集5帧...")
+            self._collect_fallback_results = []
+            self._cached_label = ""
+            self._cached_score = 0.0
+            self._recent_qr_results.clear()
+            self._collect_count = self.target_collect_frames
+            self.get_logger().info(
+                f"pic_enable=1 -> 忽略触发前缓存，开始采集触发后{self.target_collect_frames}帧..."
+            )
         self._pic_enabled = enabled
 
     def _process_qr(self, frame: np.ndarray) -> None:
@@ -387,12 +388,14 @@ class MissionVisionNode(Node):
             return
         # 02到来后采集最近5帧，从中选最优QR匹配结果发布
         if self._collect_count > 0:
-            frame_idx = 6 - self._collect_count
+            frame_idx = self.target_collect_frames - self._collect_count + 1
             if is_qr_target:
                 self._collect_results.append((label, score))
+            elif label:
+                self._collect_fallback_results.append((label, score))
             qr_hint = f"  QR={label}:{score*100:.0f}%" if is_qr_target else "  no-qr-match"
             self.get_logger().info(
-                f"采集[{frame_idx}/5] top1={topk[0][1]}:{topk[0][2]*100:.0f}%{qr_hint}"
+                f"采集[{frame_idx}/{self.target_collect_frames}] top1={topk[0][1]}:{topk[0][2]*100:.0f}%{qr_hint}"
             )
             self._collect_count -= 1
             if self._collect_count == 0:
@@ -400,9 +403,22 @@ class MissionVisionNode(Node):
                     best_label, best_score = max(self._collect_results, key=lambda x: x[1])
                     self.target_event_pub.publish(String(data=best_label))
                     self.latched_target = best_label
-                    self.get_logger().info(f"5帧采集完 -> 发布: {best_label} ({best_score:.3f})")
+                    self.get_logger().info(
+                        f"{self.target_collect_frames}帧采集完 -> 有QR匹配，发布: {best_label} ({best_score:.3f})"
+                    )
+                elif self._collect_fallback_results:
+                    best_label, best_score = max(self._collect_fallback_results, key=lambda x: x[1])
+                    self.target_event_pub.publish(String(data=best_label))
+                    self.latched_target = best_label
+                    self.get_logger().info(
+                        f"{self.target_collect_frames}帧采集完 -> 无QR匹配，发布非匹配结果: {best_label} ({best_score:.3f})"
+                    )
                 else:
-                    self.get_logger().info("5帧采集完 -> 无QR匹配，继续识别...")
+                    self.target_event_pub.publish(String(data="no_match"))
+                    self.latched_target = "no_match"
+                    self.get_logger().info(
+                        f"{self.target_collect_frames}帧采集完 -> 无有效分类，发布非匹配结果: no_match"
+                    )
             return
         # When QR targets are known, only confirm QR-matched labels
         if self.qr_target_classes and not is_qr_target:
@@ -452,7 +468,7 @@ class MissionVisionNode(Node):
         for rank, (_, raw_label, raw_score) in enumerate(topk[: self.target_rank_k], 1):
             label = str(raw_label).strip()
             score = float(raw_score)
-            if score < self.target_rank_min_score:
+            if score < max(self.target_rank_min_score, self.qr_target_min_score):
                 continue
             matched = self._match_qr_target(label)
             if matched:
